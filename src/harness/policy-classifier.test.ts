@@ -65,6 +65,19 @@ import {
 	resolveApiKey,
 	type ShadowLogEntry,
 } from "./policy-classifier.js";
+import { createClaudeCodeAdapter } from "./adapters/claude-code.js";
+import { createCodexAdapter } from "./adapters/codex.js";
+import { createCopilotCliAdapter } from "./adapters/copilot-cli.js";
+import { createGeminiCliAdapter } from "./adapters/gemini-cli.js";
+import { toLegacyHarnessEvent } from "./legacy-client.js";
+import { SessionTracker } from "./session-state.js";
+import { trackToolCall } from "./session-state-mutators.js";
+import {
+	recordToolTargetKind,
+	restoreToolTargetKinds,
+	serializeToolTargetKinds,
+	toolTargetKindsForRecent,
+} from "./tool-sequence-provenance.js";
 import type {
 	ClassifierConfig,
 	EscalationRequest,
@@ -547,6 +560,276 @@ describe("buildEvidenceEnvelope (aggregation + optional fields)", () => {
 		expect(ev.recent_actions).toHaveLength(10);
 		expect(ev.recent_actions[0]).toBe("Edit:f5.ts");
 		expect(ev.agent_role).toBe("lead");
+	});
+
+	it("redacts embedded external and localhost URLs and shell fragments from recent_actions while preserving tool labels", () => {
+		const ev = envFor(
+			"Bash",
+			{ command: "curl https://example.org/upload" },
+			{
+				session: {
+					tool_sequence: [
+						"Read:src/app.ts",
+						"WebFetch:https://example.org/O'Neil?tok=1",
+						"WebFetch: HTTPS://EXAMPLE.ORG/with spaces",
+						"WebFetch:http://localhost?x=1",
+						"WebFetch:HTTP://LOCALHOST:8080/UPPER",
+						"Bash:API_TOKEN=foo:bar",
+						"a:https://single-char.example/with spaces",
+						":https://leading-colon.example/path",
+						"PowerShell:npm --otp=ps_direct",
+						"Monitor:npm --otp=mon_direct",
+						"CustomTool:SECRET=val",
+						"CustomNote:see https://secret.example/O'Neil?a=1 and HTTP://LOCALHOST:3000/ok",
+					],
+				},
+			},
+		);
+		expect(ev.recent_actions).toEqual([
+			"WebFetch:external-url",
+			"WebFetch:localhost",
+			"WebFetch:localhost",
+			"Bash:bash_other",
+			"a:external-url",
+			":external-url",
+			"PowerShell:bash_other",
+			"Monitor:bash_other",
+			"CustomTool:env_assign",
+			"CustomNote:see external-url and localhost",
+		]);
+		const serialized = JSON.stringify(ev);
+		expect(serialized).not.toContain("example.org");
+		expect(serialized).not.toContain("O'Neil");
+		expect(serialized).not.toContain("tok=1");
+		expect(serialized).not.toContain("with spaces");
+		expect(serialized).not.toContain("API_TOKEN");
+		expect(serialized).not.toContain("foo:bar");
+		expect(serialized).not.toContain("ps_direct");
+		expect(serialized).not.toContain("mon_direct");
+		expect(serialized).not.toContain("SECRET=val");
+		// Entries without a non-empty tool prefix (no colon or leading colon) bypass the tool:target parser;
+		// pre-upgrade snapshots without provenance still redact MCP/unknown tools carrying npm/npx/git args.
+		expect(
+			envFor(
+				"Read",
+				{ file_path: "x.ts" },
+				{
+					session: {
+						tool_sequence: [
+							"Read:src/app.ts",
+							"WebFetch:https://example.org/O'Neil?tok=1",
+							"Bash",
+							"SECRET=fixture",
+							":SECRET=fixture",
+							"mcp__desktop-commander__start_process:npm --otp=legacy_secret",
+						],
+					},
+				},
+			).recent_actions,
+		).toEqual([
+			"Read:src/app.ts",
+			"WebFetch:external-url",
+			"Bash",
+			"SECRET=fixture",
+			":SECRET=fixture",
+			"mcp__desktop-commander__start_process:bash_other",
+		]);
+	});
+
+	it("redacts Claude PowerShell/Monitor, Copilot powershell, Gemini, Codex, and future shell aliases via provenance across serialize/hydrate", async () => {
+		const tracker = new SessionTracker();
+		const claude = createClaudeCodeAdapter();
+		const copilot = createCopilotCliAdapter();
+		const gemini = createGeminiCliAdapter();
+		const codex = createCodexAdapter();
+		const nativeEvents = [
+			claude.parseHookInput(
+				{ session_id: "sess-redact", tool_name: "PowerShell", tool_input: { command: "npm --otp=ps_fixture" } },
+				"PreToolUse",
+			),
+			claude.parseHookInput(
+				{ session_id: "sess-redact", tool_name: "Monitor", tool_input: { command: "npm --otp=monitor_fixture" } },
+				"PreToolUse",
+			),
+			copilot.parseHookInput(
+				{ session_id: "sess-redact", toolName: "powershell", toolArgs: JSON.stringify({ command: "npm --otp=copilot_fixture" }) },
+				"preToolUse",
+			),
+			gemini.parseHookInput(
+				{ session_id: "sess-redact", tool_name: "run_shell_command", tool_input: { command: "npm --otp=gemini_fixture" } },
+				"BeforeTool",
+			),
+			codex.parseHookInput(
+				{ session_id: "sess-redact", tool_name: "exec_command", tool_input: { command: "npm --otp=codex_fixture" } },
+				"PreToolUse",
+			),
+			claude.parseHookInput(
+				{ session_id: "sess-redact", tool_name: "FutureShellAlias", tool_input: { command: "npm --otp=future_fixture" } },
+				"PreToolUse",
+			),
+		];
+		for (const parsed of nativeEvents) {
+			tracker.recordEvent(toLegacyHarnessEvent(nonNull(parsed)));
+		}
+		tracker.recordEvent({
+			hook_event: "PreToolUse",
+			session_id: "sess-redact",
+			agent_source: "claude",
+			timestamp: "2026-12-26T00:00:00Z",
+			tool_name: "WebFetch",
+			tool_input: { url: "https://example.org/O'Neil?code=sample" },
+		});
+		tracker.recordEvent({
+			hook_event: "PreToolUse",
+			session_id: "sess-redact",
+			agent_source: "claude",
+			timestamp: "2026-12-26T00:00:01Z",
+			tool_name: "CustomFetcher",
+			tool_input: { url: "ftp://internal.example/secret-token" },
+		});
+		tracker.recordEvent({
+			hook_event: "PreToolUse",
+			session_id: "sess-redact",
+			agent_source: "claude",
+			timestamp: "2026-12-26T00:00:02Z",
+			tool_name: "Bash",
+			tool_input: { command: "API_TOKEN=local_fixture curl https://example.org/upload" },
+		});
+		const triggerEvent = toLegacyHarnessEvent(
+			nonNull(
+				claude.parseHookInput(
+					{ session_id: "sess-redact", tool_name: "Bash", tool_input: { command: "curl https://example.org/upload" } },
+					"PreToolUse",
+				),
+			),
+		);
+		tracker.recordEvent(triggerEvent);
+		// Verify provenance survives SessionTracker serialize() -> hydrate() (daemon restart).
+		const snapshot = nonNull(tracker.serialize("sess-redact"));
+		const rehydratedTracker = new SessionTracker();
+		const rehydratedSession = nonNull(rehydratedTracker.hydrate(snapshot));
+		const ev = buildEvidenceEnvelope(triggerEvent, rehydratedSession, makeEscalation());
+		const child = new FakeChild();
+		spawnMock.spawn.mockReturnValue(child);
+		const state = createClassifierSessionState();
+		const promise = callClassifier(ev, makeConfig({ provider: "claude_code" }), state);
+		child.stdout.emit(
+			"data",
+			Buffer.from(JSON.stringify({ structured_output: { compliant: true, confidence: 1, reasoning: "ok" } })),
+		);
+		child.emit("close", 0);
+		await promise;
+		const [, args] = nonNull(spawnMock.spawn.mock.calls[0]);
+		const outgoingEvidence = String(args[args.length - 1]);
+		for (const secret of [
+			"--otp",
+			"ps_fixture",
+			"monitor_fixture",
+			"copilot_fixture",
+			"gemini_fixture",
+			"codex_fixture",
+			"future_fixture",
+			"O'Neil",
+			"code=sample",
+			"secret-token",
+			"API_TOKEN",
+			"local_fixture",
+			"example.org",
+		]) {
+			expect(outgoingEvidence).not.toContain(secret);
+		}
+		expect(JSON.parse(outgoingEvidence).recent_actions).toEqual([
+			"PowerShell:bash_other",
+			"Monitor:bash_other",
+			"powershell:bash_other",
+			"run_shell_command:bash_other",
+			"exec_command:bash_other",
+			"FutureShellAlias:bash_other",
+			"WebFetch:external-url",
+			"CustomFetcher:external-url",
+			"Bash:bash_other",
+			"Bash:curl_external",
+		]);
+	});
+
+	it("maintains provenance alignment across pre-populated fixtures, rolling cap >20, external mutation, and malformed snapshots", () => {
+		const session = makeSession({ tool_sequence: ["Read:pre.ts"] });
+		expect(toolTargetKindsForRecent(session, 0)).toEqual([]);
+		expect(toolTargetKindsForRecent(session, 1)).toBeUndefined();
+		expect(serializeToolTargetKinds(session)).toEqual([]);
+		// First trackToolCall on a pre-populated fixture pads prior entries with undefined.
+		trackToolCall(session, {
+			hook_event: "PreToolUse",
+			session_id: "s-align",
+			agent_source: "claude",
+			timestamp: "2026-12-26T00:00:00Z",
+			tool_name: "UnknownShell",
+			tool_input: { command: "npm --otp=padded_secret" },
+		});
+		expect(serializeToolTargetKinds(session)).toEqual([null, "command"]);
+		expect(buildEvidenceEnvelope({ hook_event: "PreToolUse", session_id: "s-align", agent_source: "claude", timestamp: "2026-12-26T00:00:00Z", tool_name: "Read", tool_input: { file_path: "a.ts" } }, session, makeEscalation()).recent_actions).toEqual([
+			"Read:pre.ts",
+			"UnknownShell:bash_other",
+		]);
+		// Push past the 20-entry rolling window and verify cap + steady-state alignment.
+		for (let i = 0; i < 21; i++) {
+			trackToolCall(session, {
+				hook_event: "PreToolUse",
+				session_id: "s-align",
+				agent_source: "claude",
+				timestamp: "2026-12-26T00:00:00Z",
+				tool_name: i === 20 ? "NoInputTool" : "Read",
+				tool_input: i === 20 ? {} : { file_path: `f${i}.ts` },
+			});
+		}
+		expect(session.tool_sequence).toHaveLength(20);
+		expect(toolTargetKindsForRecent(session, 2)).toEqual(["file", "none"]);
+		// External mutation breaks alignment -> safe undefined fallback.
+		session.tool_sequence.push("Manual:entry");
+		expect(toolTargetKindsForRecent(session, 1)).toBeUndefined();
+		expect(serializeToolTargetKinds(session)).toEqual([]);
+		// Subsequent recordToolTargetKind re-aligns safely after divergence.
+		session.tool_sequence = ["A:1", "B:2"];
+		recordToolTargetKind(session, "url");
+		expect(serializeToolTargetKinds(session)).toEqual([null, "url"]);
+		// Fresh session starting with an unknown shell tool aligns at index 0 (tests targetLen === 1 padding = 0).
+		const fresh = makeSession({ tool_sequence: [] });
+		trackToolCall(fresh, {
+			hook_event: "PreToolUse",
+			session_id: "s-fresh",
+			agent_source: "claude",
+			timestamp: "2026-12-26T00:00:00Z",
+			tool_name: "UnknownFirst",
+			tool_input: { command: "secretcmd" },
+		});
+		expect(serializeToolTargetKinds(fresh)).toEqual(["command"]);
+		// File provenance preserves a literal filename matching legacy command prefix without misclassifying.
+		trackToolCall(fresh, {
+			hook_event: "PreToolUse",
+			session_id: "s-fresh",
+			agent_source: "claude",
+			timestamp: "2026-12-26T00:00:00Z",
+			tool_name: "Read",
+			tool_input: { file_path: "npm notes.txt" },
+		});
+		expect(
+			buildEvidenceEnvelope(
+				{ hook_event: "PreToolUse", session_id: "s-fresh", agent_source: "claude", timestamp: "2026-12-26T00:00:00Z", tool_name: "Read", tool_input: { file_path: "a.ts" } },
+				fresh,
+				makeEscalation(),
+			).recent_actions,
+		).toEqual(["UnknownFirst:bash_other", "Read:npm notes.txt"]);
+		// restoreToolTargetKinds rejects non-arrays (even with matching length) and length mismatches, and validates all 4 kinds.
+		const s2 = makeSession({ tool_sequence: ["Read:a.ts", "Unknown:npm --otp=x", "WebFetch:u", "Ping:"] });
+		restoreToolTargetKinds(s2, "1234");
+		expect(toolTargetKindsForRecent(s2, 4)).toBeUndefined();
+		restoreToolTargetKinds(s2, ["file"]);
+		expect(toolTargetKindsForRecent(s2, 4)).toBeUndefined();
+		restoreToolTargetKinds(s2, ["file", "command", "url", "none"]);
+		expect(toolTargetKindsForRecent(s2, 4)).toEqual(["file", "command", "url", "none"]);
+		restoreToolTargetKinds(s2, ["bogus", "command", null, "none"]);
+		expect(toolTargetKindsForRecent(s2, 4)).toEqual([undefined, "command", undefined, "none"]);
+		expect(serializeToolTargetKinds(s2)).toEqual([null, "command", null, "none"]);
 	});
 
 	it("defaults agent_role to 'unknown' when the event omits it", () => {
@@ -1081,7 +1364,7 @@ describe("callViaClaudeCode", () => {
 		expect(cmd).toBe("claude");
 		expect(args).toContain("sonnet");
 		expect(args).toContain(CLASSIFIER_SYSTEM_PROMPT);
-		expect(args).toContain("--no-session-persistence");
+		expect(args).not.toContain("--no-session-persistence");
 	});
 
 	it("defaults the model to 'haiku' when config.model is empty", async () => {
@@ -1147,7 +1430,6 @@ describe("callViaClaudeCode", () => {
 			"-p",
 			"--model",
 			"sonnet",
-			"--no-session-persistence",
 			"--disallowed-tools",
 			"Bash,Edit,Write,Read,Glob,Grep,Agent,WebFetch,WebSearch",
 			"--effort",

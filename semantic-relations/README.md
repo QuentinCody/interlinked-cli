@@ -85,7 +85,14 @@ states. A completed artifact means cohort accounting completed, not successful j
 Commands return 0 for artifact completion and 1 for invalid configuration/artifacts;
 read the retained statuses for model failures. D/J/H are independent arms, not a cascade.
 H runs in an empty directory with tools and MCP explicitly disabled, fixed system prompt,
-safe mode and no persistence. It must pass the isolation canary and expose empty tool
+safe mode, and default Claude session persistence (`HAIKU_POLICY.persistence: true`,
+honoring `CLAUDE_CODE_SKIP_PROMPT_HISTORY` and `CLAUDE_CONFIG_DIR` when set by the
+operator). Because `interlinked.relation-freeze/1` closes over both `HAIKU_POLICY` and
+the implementation sources, previously frozen local bundles (including Jev-only freezes)
+cannot be assessed without migration: refresh the Haiku `identity` in `engines.json`
+(using `haikuIdentity(command, model)` or the study drivers `run-experiments.ts` /
+`runtime-evaluation.ts`), then run `prepare` → `freeze` → `assess` to build a new
+frozen input bundle. It must pass the isolation canary and expose empty tool
 inventory; attempted tool calls invalidate the result. Authentication failures remain
 failures, with usage/cost retained where available.
 On macOS the minimal environment retains `USER` as well as `HOME`, so Claude Code

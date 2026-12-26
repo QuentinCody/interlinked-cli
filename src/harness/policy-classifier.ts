@@ -46,6 +46,7 @@ import {
 	parseOpenAIResponse,
 } from "./policy-classifier-parsers.js";
 import { loadPolicies } from "./policy-classifier-policies.js";
+import { type ToolTargetKind, toolTargetKindsForRecent } from "./tool-sequence-provenance.js";
 import type {
 	ClassifierConfig,
 	EscalationRequest,
@@ -155,6 +156,38 @@ function buildTargetSummary(toolName: string, toolInput: JsonObject): string {
 // Evidence Envelope Builder
 // ===========================================
 
+const SHELL_TOOL_NAMES = new Set([
+	"bash", "shell", "shell_command", "terminal", "run_command",
+	"run_shell_command", "exec_command", "execute", "powershell", "monitor",
+]);
+const LEGACY_CMD_TARGET_RE = /^\s*(?:npm|npx|git)\s+\S/i;
+const LOCALHOST_URL_RE = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::|\/|\?|#|$)/i;
+
+/** Redact URLs and shell command fragments from session trajectory entries before serialization. */
+function redactRecentAction(entry: string, kind?: ToolTargetKind): string {
+	const colon = entry.indexOf(":");
+	if (colon > 0) {
+		const tool = entry.slice(0, colon);
+		const target = entry.slice(colon + 1);
+		if (kind === "url" || /^\s*https?:\/\//i.test(target)) {
+			return `${tool}:${LOCALHOST_URL_RE.test(target.trimStart()) ? "localhost" : "external-url"}`;
+		}
+		if (
+			kind === "command" ||
+			SHELL_TOOL_NAMES.has(tool.toLowerCase()) ||
+			(kind !== "file" && LEGACY_CMD_TARGET_RE.test(target))
+		) {
+			return `${tool}:${classifyCommand(target)}`;
+		}
+		if (/^\s*[A-Za-z_][A-Za-z0-9_]*=/.test(target)) {
+			return `${tool}:env_assign`;
+		}
+	}
+	return entry.replace(/https?:\/\/[^\s"<>]+/gi, (url) =>
+		LOCALHOST_URL_RE.test(url) ? "localhost" : "external-url",
+	);
+}
+
 /**
  * Build a redacted, structured evidence envelope for the classifier.
  * This is the SINGLE serialization point — all data leaving the process
@@ -172,8 +205,12 @@ export function buildEvidenceEnvelope(
 	const toolInput = event.tool_input || {};
 	const toolName = event.tool_name || "";
 
-	// Classify recent actions (last 10 from tool_sequence)
-	const recentActions = session.tool_sequence.slice(-10);
+	// Classify recent actions (last 10 from tool_sequence, redacting URLs and shell commands)
+	const recentEntries = session.tool_sequence.slice(-10);
+	const recentKinds = toolTargetKindsForRecent(session, recentEntries.length);
+	const recentActions = recentEntries.map((entry, idx) =>
+		redactRecentAction(entry, recentKinds?.[idx]),
+	);
 
 	// Count taint sources by level
 	const taintSourceLevels = session.taint_sources.map((s) => s.level);
@@ -265,7 +302,9 @@ const CLASSIFIER_JSON_SCHEMA = JSON.stringify({
 /**
  * Call the classifier via the `claude` CLI subprocess.
  * Uses the user's existing Claude Code subscription (Max/Pro) — no API key needed.
- * Uses --bare to skip hooks/LSP (avoids recursive harness, faster startup).
+ * Denies built-in tools via `--disallowed-tools` and retains default Claude session
+ * persistence (honoring `CLAUDE_CODE_SKIP_PROMPT_HISTORY` and `CLAUDE_CONFIG_DIR`
+ * when set by the operator).
  */
 async function callViaClaudeCode(
 	evidence: string,
@@ -282,7 +321,6 @@ async function callViaClaudeCode(
 				"-p",
 				"--model",
 				model,
-				"--no-session-persistence",
 				"--disallowed-tools",
 				"Bash,Edit,Write,Read,Glob,Grep,Agent,WebFetch,WebSearch",
 				"--effort",

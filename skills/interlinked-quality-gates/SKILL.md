@@ -29,7 +29,8 @@ ambiguous identity, changed measurement conditions and unresolved sides remain
 non-comparable. A changed probability or categorical answer is not a repair verdict.
 Explicit D/J/H engine records pin backend, model identity, budgets and uncertainty
 band; the default v1 backend remains Ollama. H is an independent Haiku 5.5 low arm,
-with empty tools/MCP, safe mode, no persistence and a required canary. Preserve
+with empty tools/MCP, safe mode, default session persistence (honoring
+`CLAUDE_CODE_SKIP_PROMPT_HISTORY` and `CLAUDE_CONFIG_DIR`), and a required canary. Preserve
 unavailable arms; never replace them silently. No downloads are automatic.
 `labels` creates blind Astra review inputs. `audit --labels FILE` separates model
 reference agreement from fixture evidence, reports candidate recall first, and uses
