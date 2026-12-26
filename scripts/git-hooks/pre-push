@@ -29,8 +29,128 @@ esac
 # generated elsewhere, even after the commit, cannot establish source identity.
 remote="$1"
 url="$2"
-source_root="$(pwd -P)"
+initial_pwd="$(pwd -P)"
 hook_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+resolve_path_from() {
+    case "$2" in
+        /*) printf '%s\n' "$2" ;;
+        *) printf '%s/%s\n' "$1" "$2" ;;
+    esac
+}
+format_git_alt_paths() {
+    node -e '
+const fs = require("node:fs");
+const path = require("node:path");
+const ESC = { 0x61: 7, 0x62: 8, 0x66: 12, 0x6e: 10, 0x72: 13, 0x74: 9, 0x76: 11, 0x5c: 0x5c, 0x22: 0x22 };
+const REV = { 7: "\\a", 8: "\\b", 12: "\\f", 10: "\\n", 13: "\\r", 9: "\\t", 11: "\\v", 0x5c: "\\\\", 0x22: "\\\"" };
+function parseAltList(raw) {
+    const buf = Buffer.from(raw, "utf8");
+    const out = [];
+    let i = 0;
+    while (i < buf.length) {
+        if (buf[i] === 0x3a) { i++; continue; }
+        if (buf[i] === 0x22) {
+            i++;
+            const bytes = [];
+            while (i < buf.length) {
+                const b = buf[i++];
+                if (b === 0x22) break;
+                if (b === 0x5c && i < buf.length) {
+                    const e = buf[i++];
+                    if (e in ESC) { bytes.push(ESC[e]); continue; }
+                    if (e >= 0x30 && e <= 0x33 && i + 1 < buf.length &&
+                        buf[i] >= 0x30 && buf[i] <= 0x37 && buf[i + 1] >= 0x30 && buf[i + 1] <= 0x37) {
+                        bytes.push(((e - 48) << 6) | ((buf[i] - 48) << 3) | (buf[i + 1] - 48));
+                        i += 2;
+                        continue;
+                    }
+                    bytes.push(e);
+                    continue;
+                }
+                bytes.push(b);
+            }
+            while (i < buf.length && buf[i] !== 0x3a) i++;
+            if (i < buf.length && buf[i] === 0x3a) i++;
+            if (bytes.length) out.push(Buffer.from(bytes));
+        } else {
+            let end = buf.indexOf(0x3a, i);
+            if (end === -1) end = buf.length;
+            if (end > i) out.push(buf.subarray(i, end));
+            i = end + 1;
+        }
+    }
+    return out;
+}
+function joinFromBase(baseBuf, entryBuf) {
+    return entryBuf[0] === 0x2f ? entryBuf : Buffer.concat([baseBuf, Buffer.from("/"), entryBuf]);
+}
+function cQuote(buf, forEnv) {
+    let needs = false;
+    for (let i = 0; i < buf.length; i++) {
+        const b = buf[i];
+        if (b < 0x20 || b >= 0x7f || b === 0x22 || b === 0x5c || (forEnv && b === 0x3a) || (!forEnv && i === 0 && b === 0x23)) {
+            needs = true;
+            break;
+        }
+    }
+    if (!needs) return buf.toString("ascii");
+    let res = "\"";
+    for (const b of buf) {
+        if (b in REV) res += REV[b];
+        else if (b < 0x20 || b >= 0x7f) res += "\\" + b.toString(8).padStart(3, "0");
+        else res += String.fromCharCode(b);
+    }
+    return res + "\"";
+}
+const [mode, ...args] = process.argv.slice(1);
+if (mode === "env") {
+    const [base, raw] = args;
+    const baseBuf = Buffer.from(base, "utf8");
+    const resolved = parseAltList(raw).map((e) => joinFromBase(baseBuf, e));
+    process.stdout.write(resolved.map((e) => cQuote(e, true)).join(":"));
+} else if (mode === "file") {
+    const [dest, objDir, altRaw, commonDir, gitDir] = args;
+    const seen = new Set();
+    const lines = [];
+    const addBuf = (b) => {
+        if (!b || !b.length) return;
+        const key = b.toString("hex");
+        if (seen.has(key)) return;
+        seen.add(key);
+        lines.push(cQuote(b, false));
+    };
+    const addStr = (p) => { if (p) addBuf(Buffer.from(p, "utf8")); };
+    if (objDir) addStr(objDir);
+    if (altRaw) for (const e of parseAltList(altRaw)) addBuf(e);
+    if (commonDir) addStr(path.join(commonDir, "objects"));
+    if (gitDir && gitDir !== commonDir) {
+        const gdObj = path.join(gitDir, "objects");
+        if (fs.existsSync(gdObj)) addStr(gdObj);
+    }
+    fs.writeFileSync(dest, lines.join("\n") + (lines.length ? "\n" : ""));
+}
+' "$@"
+}
+# Resolve the pushed repository and any external object stores BEFORE clearing
+# inherited Git overrides so linked worktrees, explicit --git-dir/--work-tree
+# pushes from outside the checkout, split GIT_COMMON_DIR layouts, and
+# quoted/relative/absolute object-store paths keep full source repository
+# access while child tests run with clean discovery.
+source_git_dir="$(git rev-parse --absolute-git-dir 2>/dev/null || true)"
+source_common_dir="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+if [ -z "$source_common_dir" ]; then
+    raw_common_dir="$(git rev-parse --git-common-dir 2>/dev/null || true)"
+    [ -n "$raw_common_dir" ] && source_common_dir="$(resolve_path_from "$initial_pwd" "$raw_common_dir")"
+fi
+source_object_format="$(git rev-parse --show-object-format 2>/dev/null || echo sha1)"
+source_root="$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "$initial_pwd")"
+source_root="$(cd "$source_root" && pwd -P)"
+source_explicit_common_dir=""
+[ -n "${GIT_COMMON_DIR:-}" ] && source_explicit_common_dir="$(resolve_path_from "$initial_pwd" "$GIT_COMMON_DIR")"
+source_git_object_dir=""
+[ -n "${GIT_OBJECT_DIRECTORY:-}" ] && source_git_object_dir="$(resolve_path_from "$initial_pwd" "$GIT_OBJECT_DIRECTORY")"
+source_git_alt_object_dirs=""
+[ -n "${GIT_ALTERNATE_OBJECT_DIRECTORIES:-}" ] && source_git_alt_object_dirs="$(format_git_alt_paths env "$initial_pwd" "$GIT_ALTERNATE_OBJECT_DIRECTORIES")"
 # Git has already selected this pinned hook. Its command-scoped override must
 # not replace hook configuration in repositories created by verification.
 # The managed launcher refuses inherited Git overrides, so this removes only
@@ -39,6 +159,45 @@ if [ "${INTERLINKED_MANAGED_PUSH_HOOK:-}" = "$hook_dir" ]; then
     unset GIT_CONFIG_PARAMETERS
 fi
 unset INTERLINKED_MANAGED_PUSH_HOOK
+# Clear repo-local Git environment overrides (e.g., GIT_DIR exported into
+# hooks run from linked worktrees, object-store overrides, and index/graft
+# paths) so git-fixture tests inside the disposable verification export
+# discover their own temporary repos instead of mutating the parent repo.
+# Ordinary GIT_CONFIG* overrides remain governed by the managed check above.
+unset GIT_DIR GIT_WORK_TREE GIT_IMPLICIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
+    GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_GRAFT_FILE \
+    GIT_SHALLOW_FILE GIT_NO_REPLACE_OBJECTS GIT_REPLACE_REF_BASE GIT_PREFIX
+run_with_source_objects() {
+    (
+        if [ -n "$source_explicit_common_dir" ]; then export GIT_COMMON_DIR="$source_explicit_common_dir"; fi
+        if [ -n "$source_git_object_dir" ]; then export GIT_OBJECT_DIRECTORY="$source_git_object_dir"; fi
+        if [ -n "$source_git_alt_object_dirs" ]; then export GIT_ALTERNATE_OBJECT_DIRECTORIES="$source_git_alt_object_dirs"; fi
+        "$@"
+    )
+}
+source_git() {
+    if [ -n "$source_git_dir" ]; then
+        run_with_source_objects git --git-dir="$source_git_dir" "$@"
+    else
+        run_with_source_objects git -C "$source_root" "$@"
+    fi
+}
+export_revision() {
+    local target="$1" sha="$2"
+    if [ -n "$source_git_object_dir" ] || [ -n "$source_git_alt_object_dirs" ] || [ -n "$source_explicit_common_dir" ]; then
+        # Self-contained disposable repo with local alternates gives both the
+        # gate and verification child processes read access to commits stored
+        # in external object directories or split GIT_COMMON_DIR layouts
+        # without re-exporting GIT_* env vars.
+        mkdir -p "$target" || return 1
+        git -c core.hooksPath=/dev/null -C "$target" init -q --object-format="$source_object_format" || return 1
+        format_git_alt_paths file "$target/.git/objects/info/alternates" \
+            "$source_git_object_dir" "$source_git_alt_object_dirs" "$source_common_dir" "$source_git_dir" || return 1
+        git -c core.hooksPath=/dev/null -C "$target" checkout --detach --quiet "$sha" || return 1
+        return 0
+    fi
+    source_git worktree add --detach --quiet "$target" "$sha"
+}
 # Every `bounded` step writes one stage-timing row (wait/exec ms, why no
 # verdict) through src/harness/verification-stages.ts. The gate runs inside a
 # disposable export whose .interlinked/ vanishes, so the ledger is pinned to
@@ -54,7 +213,7 @@ if ! printf '%s' "${INTERLINKED_VERIFICATION_TRACE:-}" | grep -Eq '^[A-Za-z0-9-]
 fi
 export INTERLINKED_VERIFICATION_TRACE
 echo "[pre-push] verification trace $INTERLINKED_VERIFICATION_TRACE (interlinked tests trace --trace $INTERLINKED_VERIFICATION_TRACE)"
-zero=$(git hash-object --stdin </dev/null | tr '0-9a-f' '0')
+zero=$(source_git hash-object --stdin </dev/null | tr '0-9a-f' '0')
 protected_branch_re='^(main|master)$'
 push_shas=()
 push_paths=()
@@ -67,10 +226,10 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     [[ "$branch_short" =~ $protected_branch_re ]] || continue
     docs_only=1
     pkg_touched=0
-    if [ "$remote_sha" = "$zero" ] || ! diff_files="$(git diff --name-only "$remote_sha" "$local_sha" 2>/dev/null)"; then
+    if [ "$remote_sha" = "$zero" ] || ! diff_files="$(source_git diff --name-only "$remote_sha" "$local_sha" 2>/dev/null)"; then
         docs_only=0
         pkg_touched=1
-        diff_files="$(git ls-tree -r --name-only "$local_sha")" || exit 1
+        diff_files="$(source_git ls-tree -r --name-only "$local_sha")" || exit 1
     else
         if [ -z "$diff_files" ] || printf '%s\n' "$diff_files" | grep -vE '\.md$' >/dev/null; then docs_only=0; fi
         if printf '%s\n' "$diff_files" | grep -E '^(package(-lock)?\.json|\.npmignore|tsup\.config|src/index\.ts|src/hook-entry\.ts|src/harness/server\.ts|src/lib/demo-runtime/|scripts/(fix-dist-dts|copy-runtime-assets|ci-packaging|ci-local|smoke-tarball-install|smoke-onboarding)\.)' >/dev/null; then pkg_touched=1; fi
@@ -84,7 +243,7 @@ done
 export_dir=""
 cleanup_export() {
     if [ -n "$export_dir" ]; then
-        git -C "$source_root" worktree remove --force "$export_dir/tree" >/dev/null 2>&1
+        source_git worktree remove --force "$export_dir/tree" >/dev/null 2>&1
         rm -rf "$export_dir" >/dev/null 2>&1
         export_dir=""
     fi
@@ -189,7 +348,7 @@ coverage_index_compare_handoff() {
     log="$source_root/.interlinked/coverage-index-compare.log"
     mkdir -p "$source_root/.interlinked" || return 0
     (
-        trap 'git -C "$source_root" worktree remove --force "$owned/tree" >/dev/null 2>&1; rm -rf "$owned" >/dev/null 2>&1' EXIT
+        trap 'source_git worktree remove --force "$owned/tree" >/dev/null 2>&1; rm -rf "$owned" >/dev/null 2>&1' EXIT
         export_dir=""
         coverage_index_compare "$full_json"
     ) </dev/null >>"$log" 2>&1 &
@@ -204,7 +363,7 @@ run_gate() {
     local push_sha="$1" changed_paths="$2" docs_only="$3" pkg_touched="$4"
     local gate_dir cov_files cov_report cov_scope cov_cli cov_json cov_status cov_verdict cov_targets cov_compare_json=""
     export_dir="$(mktemp -d "${TMPDIR:-/tmp}/prepush-revision-XXXXXX")" || return 1
-    if ! git worktree add --detach --quiet "$export_dir/tree" "$push_sha" \
+    if ! export_revision "$export_dir/tree" "$push_sha" \
         || [ -e "$export_dir/tree/node_modules" ] || [ -L "$export_dir/tree/node_modules" ] \
         || ! ln -s "$source_root/node_modules" "$export_dir/tree/node_modules"; then
         echo "[pre-push] Cannot export $push_sha for verification; push blocked."

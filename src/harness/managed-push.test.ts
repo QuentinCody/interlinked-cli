@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -137,6 +137,153 @@ describe("managed native push handoff", () => {
         expect(output).toContain("typecheck:stable failed");
         expect(result.status).not.toBe(0);
         expect(git(remote, "for-each-ref", "--format=%(refname)", "refs/heads")).toBe("");
+    });
+
+    it("isolates verification fixtures from inherited Git repo env vars across linked worktree and explicit --git-dir pushes", () => {
+        const { root, remote } = fixture();
+        repositoryConfigGate(root);
+        writeFileSync(join(root, "check-git.cjs"), `const fs = require("node:fs"), path = require("node:path"), { execFileSync } = require("node:child_process");
+const leaked = ["GIT_DIR","GIT_WORK_TREE","GIT_IMPLICIT_WORK_TREE","GIT_INDEX_FILE","GIT_COMMON_DIR","GIT_OBJECT_DIRECTORY","GIT_ALTERNATE_OBJECT_DIRECTORIES","GIT_GRAFT_FILE","GIT_SHALLOW_FILE","GIT_NO_REPLACE_OBJECTS","GIT_REPLACE_REF_BASE","GIT_PREFIX"].filter(k => process.env[k] !== undefined);
+console.log("leaked-git-vars=" + leaked.join(","));
+const shownPkg = execFileSync("git", ["show", "HEAD:package.json"], { encoding: "utf8" });
+if (!shownPkg.includes("managed-config-fixture")) throw new Error("export HEAD:package.json unreadable");
+execFileSync("git", ["diff", "--quiet", "HEAD", "--"]);
+console.log("export-show=ok");
+const nested = fs.realpathSync(fs.mkdtempSync(path.join(require("node:os").tmpdir(), "managed-nested-wt-")));
+const git = (...args) => execFileSync("git", args, { cwd: nested, encoding: "utf8" }).trim();
+try {
+    git("init", "-q"); git("config", "core.hooksPath", "own-hooks");
+    fs.writeFileSync(path.join(nested, "nested.txt"), "isolated\\n");
+    git("add", "nested.txt");
+    git("-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture", "commit", "-qm", "nested");
+    const top = fs.realpathSync(git("rev-parse", "--show-toplevel"));
+    if (top !== nested) throw new Error("nested top mismatch: " + top + " vs " + nested);
+    console.log("nested-commit=ok");
+    console.log("nested-top=" + top);
+    process.exitCode = 1;
+} finally { fs.rmSync(nested, { recursive: true, force: true }); }\n`);
+        mkdirSync(join(root, "sub"), { recursive: true });
+        writeFileSync(join(root, "sub/keep.txt"), "keep\n");
+        git(root, "add", "check-git.cjs", "sub/keep.txt");
+        git(root, "commit", "-qm", "check repo-local git env isolation");
+        const headBefore = git(root, "rev-parse", "HEAD");
+        const hookBefore = git(root, "config", "--get", "core.hooksPath");
+        const wt = join(dirname(root), "linked-wt");
+        git(root, "worktree", "add", "-q", "-b", "wt-branch", wt, "HEAD");
+        // Linked worktrees do not carry untracked node_modules automatically; point to main's fixture node_modules.
+        mkdirSync(join(wt, "node_modules/tsx/dist"), { recursive: true });
+        copyFileSync(join(root, "node_modules/tsx/dist/loader.mjs"), join(wt, "node_modules/tsx/dist/loader.mjs"));
+        git(root, "config", "core.hooksPath", join(root, "scripts/git-hooks"));
+        const worktreesBefore = git(root, "worktree", "list", "--porcelain").split("\n").filter(l => l.startsWith("worktree ")).length;
+        const rootStatusBefore = git(root, "status", "--porcelain");
+        const wtStatusBefore = git(wt, "status", "--porcelain");
+
+        // 1) Push from linked worktree root (Git exports GIT_DIR pointing to .git/worktrees/linked-wt)
+        const wtRoot = execute(wt, "git push origin wt-branch:main");
+        const wtRootOut = `${wtRoot.stdout}${wtRoot.stderr}`;
+        expect(wtRoot.status).not.toBe(0);
+        expect(wtRootOut).toContain("leaked-git-vars=\n");
+        expect(wtRootOut).toContain("export-show=ok\n");
+        expect(wtRootOut).toContain("nested-commit=ok\n");
+        expect(wtRootOut).toContain("nested-top=");
+        expect(wtRootOut).toContain("typecheck:stable failed");
+
+        // 2) Push from linked worktree subdirectory (Git also exports GIT_PREFIX=sub/)
+        const wtSub = execute(join(wt, "sub"), "git push origin wt-branch:main");
+        const wtSubOut = `${wtSub.stdout}${wtSub.stderr}`;
+        expect(wtSub.status).not.toBe(0);
+        expect(wtSubOut).toContain("leaked-git-vars=\n");
+        expect(wtSubOut).toContain("export-show=ok\n");
+        expect(wtSubOut).toContain("nested-commit=ok\n");
+        expect(wtSubOut).toContain("nested-top=");
+        expect(wtSubOut).toContain("typecheck:stable failed");
+
+        // 3) Explicit --git-dir / --work-tree push from outside the checkout
+        const outside = join(dirname(root), "outside");
+        mkdirSync(outside, { recursive: true });
+        const explicit = execute(outside, `git --git-dir='${join(root, ".git")}' --work-tree='${root}' push origin main`);
+        const explicitOut = `${explicit.stdout}${explicit.stderr}`;
+        expect(explicit.status).not.toBe(0);
+        expect(explicitOut).not.toContain("not a git repository");
+        expect(explicitOut).toContain("leaked-git-vars=\n");
+        expect(explicitOut).toContain("export-show=ok\n");
+        expect(explicitOut).toContain("nested-commit=ok\n");
+        expect(explicitOut).toContain("nested-top=");
+        expect(explicitOut).toContain("typecheck:stable failed");
+
+        // 4) Commit stored exclusively in a separate object store (absolute, relative, and Git C-quoted colon alternate paths)
+        const altObjects = join(dirname(root), "alt-objects");
+        const colonAltObjects = join(dirname(root), "alt:colon", "objects");
+        mkdirSync(altObjects, { recursive: true });
+        mkdirSync(colonAltObjects, { recursive: true });
+        const absObjEnv = { ...process.env, GIT_OBJECT_DIRECTORY: altObjects, GIT_ALTERNATE_OBJECT_DIRECTORIES: join(root, ".git/objects") };
+        const altBlob = spawnSync("git", ["hash-object", "-w", "--stdin"], { cwd: root, env: absObjEnv, input: "separate-store\n", encoding: "utf8" }).stdout.trim();
+        const baseTree = spawnSync("git", ["rev-parse", "HEAD^{tree}"], { cwd: root, env: absObjEnv, encoding: "utf8" }).stdout.trim();
+        const altCommit = spawnSync("git", ["commit-tree", baseTree, "-p", headBefore, "-m", "alt-object-store commit"], { cwd: root, env: absObjEnv, encoding: "utf8" }).stdout.trim();
+        expect(altBlob).toMatch(/^[0-9a-f]{40}$/);
+        expect(altCommit).toMatch(/^[0-9a-f]{40}$/);
+        // Confirm the commit is unavailable without the separate object store.
+        expect(spawnSync("git", ["cat-file", "-e", `${altCommit}^{commit}`], { cwd: root }).status).not.toBe(0);
+        const colonObjEnv = { ...process.env, GIT_OBJECT_DIRECTORY: colonAltObjects, GIT_ALTERNATE_OBJECT_DIRECTORIES: join(root, ".git/objects") };
+        const colonCommit = spawnSync("git", ["commit-tree", baseTree, "-p", headBefore, "-m", "quoted-colon-alternate commit"], { cwd: root, env: colonObjEnv, encoding: "utf8" }).stdout.trim();
+        expect(colonCommit).toMatch(/^[0-9a-f]{40}$/);
+        expect(spawnSync("git", ["cat-file", "-e", `${colonCommit}^{commit}`], { cwd: root }).status).not.toBe(0);
+        // Relative symlink followed by ".." — lexical path.resolve would collapse symlink/.. incorrectly.
+        const deepDir = join(dirname(root), "alt:colon", "nested");
+        mkdirSync(deepDir, { recursive: true });
+        symlinkSync(deepDir, join(outside, "sym-to-nested"));
+        for (const { sha, env: separateEnv } of [
+            { sha: altCommit, env: absObjEnv },
+            { sha: altCommit, env: { ...process.env, GIT_OBJECT_DIRECTORY: "../alt-objects", GIT_ALTERNATE_OBJECT_DIRECTORIES: "../work/.git/objects" } },
+            { sha: altCommit, env: { ...process.env, GIT_ALTERNATE_OBJECT_DIRECTORIES: "../alt-objects" } },
+            { sha: colonCommit, env: { ...process.env, GIT_ALTERNATE_OBJECT_DIRECTORIES: '"../alt:colon/objects"' } },
+            { sha: colonCommit, env: { ...process.env, GIT_ALTERNATE_OBJECT_DIRECTORIES: `"${colonAltObjects}"` } },
+            { sha: colonCommit, env: { ...process.env, GIT_ALTERNATE_OBJECT_DIRECTORIES: '"../alt:colon/objects":../work/.git/objects' } },
+            { sha: colonCommit, env: { ...process.env, GIT_ALTERNATE_OBJECT_DIRECTORIES: '"sym-to-nested/../objects"' } },
+        ]) {
+            const separatePush = execute(outside, `git --git-dir='${join(root, ".git")}' --work-tree='${root}' push origin ${sha}:refs/heads/main`, separateEnv);
+            const separateOut = `${separatePush.stdout}${separatePush.stderr}`;
+            expect(separatePush.status).not.toBe(0);
+            expect(separateOut).not.toContain("unable to normalize alternate object path");
+            expect(separateOut).not.toContain("not a tree object");
+            expect(separateOut).not.toContain("not a git repository");
+            expect(separateOut).toContain("leaked-git-vars=\n");
+            expect(separateOut).toContain("export-show=ok\n");
+            expect(separateOut).toContain("nested-commit=ok\n");
+            expect(separateOut).toContain("nested-top=");
+            expect(separateOut).toContain("typecheck:stable failed");
+        }
+
+        // 5) Explicit split GIT_DIR + GIT_COMMON_DIR layout (no commondir file or objects/ in GIT_DIR)
+        const splitGitDir = join(dirname(root), "split-git-dir");
+        mkdirSync(splitGitDir, { recursive: true });
+        writeFileSync(join(splitGitDir, "HEAD"), `${headBefore}\n`);
+        const splitPush = execute(outside, `git push origin HEAD:refs/heads/main`, {
+            ...process.env,
+            GIT_DIR: splitGitDir,
+            GIT_COMMON_DIR: join(root, ".git"),
+            GIT_WORK_TREE: root,
+        });
+        const splitOut = `${splitPush.stdout}${splitPush.stderr}`;
+        expect(splitPush.status).not.toBe(0);
+        expect(splitOut).not.toContain("not a tree object");
+        expect(splitOut).not.toContain("not a git repository");
+        expect(splitOut).toContain("leaked-git-vars=\n");
+        expect(splitOut).toContain("export-show=ok\n");
+        expect(splitOut).toContain("nested-commit=ok\n");
+        expect(splitOut).toContain("nested-top=");
+        expect(splitOut).toContain("typecheck:stable failed");
+
+        // Parent repo, linked worktree, config, remote, and worktree list must all remain intact.
+        expect(git(root, "rev-parse", "HEAD")).toBe(headBefore);
+        expect(git(wt, "rev-parse", "HEAD")).toBe(headBefore);
+        expect(git(root, "config", "--get", "core.hooksPath")).toBe(join(root, "scripts/git-hooks"));
+        expect(hookBefore).toBe("scripts/git-hooks");
+        expect(git(root, "status", "--porcelain")).toBe(rootStatusBefore);
+        expect(git(wt, "status", "--porcelain")).toBe(wtStatusBefore);
+        expect(git(remote, "for-each-ref", "--format=%(refname)", "refs/heads")).toBe("");
+        const worktreesAfter = git(root, "worktree", "list", "--porcelain").split("\n").filter(l => l.startsWith("worktree ")).length;
+        expect(worktreesAfter).toBe(worktreesBefore);
     });
 
     it("retains the legacy path for a group-writable Node executable", () => {
