@@ -73,6 +73,7 @@ import {
 import { restoreExternalOrigins, serializeExternalOrigins } from "./external-origin-store.js";
 import { restoreTaintedFiles, serializeTaintedFiles } from "./taint-file-lineage.js";
 import { restoreLineage, serializeLineage } from "./taint-lineage.js";
+import { restoreToolTargetKinds, serializeToolTargetKinds } from "./tool-sequence-provenance.js";
 // Per-event trajectory mutators + session-ack helpers live in
 // session-state-mutators.ts (a line-cap split). The SessionTracker class below
 // drives them; acknowledgeChecks/isAcknowledged are re-exported because external
@@ -381,6 +382,7 @@ export class SessionTracker {
 		restoreExternalOrigins(session, snapshot.external_origin_files);
 		restoreLineage(session, snapshot.taint_actors);
 		restoreTaintedFiles(session, snapshot.taint_files);
+		restoreToolTargetKinds(session, snapshot.tool_sequence_kinds);
 		this.sessions.set(session.session_id, session);
 		this.seqCounters.set(session.session_id, readNumber(snapshot.last_seq, 0));
 		return session;
@@ -437,6 +439,7 @@ function serializeSessionExtrasFileState(s: SessionTrajectory): JsonObject {
 		// session level and no file is tainted (fail safe).
 		taint_actors: serializeLineage(s),
 		taint_files: serializeTaintedFiles(s),
+		tool_sequence_kinds: serializeToolTargetKinds(s),
 		non_doc_files_edited_since_commit: s.non_doc_files_edited_since_commit
 			? [...s.non_doc_files_edited_since_commit]
 			: [],

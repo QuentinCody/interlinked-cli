@@ -13,7 +13,7 @@ import { clopperPearsonOneSided, auditRelations } from "./relation-audit.js";
 import { fixtureRelationPlan } from "./relation-fixtures.js";
 import { RELATION_CONTRACTS } from "./relation-contracts.js";
 import type { RelationBackend } from "./relation-engines.js";
-import { haikuArgs, haikuEnvironment, validateHaikuIsolation } from "./relation-haiku.js";
+import { HAIKU_POLICY, haikuArgs, haikuEnvironment, validateHaikuIsolation } from "./relation-haiku.js";
 
 const engine: EngineSpec = { id: "J", backend: "typesafe", model: "fixture-model", identity: "fixture-model", command: null, endpoint: null, effort: null, maxCalls: 100, maxUsd: 1, timeoutMs: 1000, band: [.2,.8] };
 const dirs: string[] = [];
@@ -77,11 +77,37 @@ test("one-sided exact binomial convention reproduces the preregistered boundary"
 });
 
 test("H rejects available tools and attempted calls even when the response looks valid", () => {
+    expect(HAIKU_POLICY).toMatchObject({ tools: [], mcpServers: {}, safeMode: true, slashCommands: false, persistence: true, version: 1 });
     expect(haikuEnvironment().USER).toBe(process.env.USER);
     expect(haikuEnvironment().HOME).toBe(process.env.HOME);
+    const savedSkip = process.env.CLAUDE_CODE_SKIP_PROMPT_HISTORY;
+    const savedConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    try {
+        delete process.env.CLAUDE_CODE_SKIP_PROMPT_HISTORY;
+        delete process.env.CLAUDE_CONFIG_DIR;
+        const cleanEnv = haikuEnvironment();
+        expect(Object.hasOwn(cleanEnv, "CLAUDE_CODE_SKIP_PROMPT_HISTORY")).toBe(false);
+        expect(Object.hasOwn(cleanEnv, "CLAUDE_CONFIG_DIR")).toBe(false);
+        process.env.CLAUDE_CODE_SKIP_PROMPT_HISTORY = "1";
+        process.env.CLAUDE_CONFIG_DIR = "/tmp/custom-claude-config";
+        expect(haikuEnvironment().CLAUDE_CODE_SKIP_PROMPT_HISTORY).toBe("1");
+        expect(haikuEnvironment().CLAUDE_CONFIG_DIR).toBe("/tmp/custom-claude-config");
+    } finally {
+        if (savedSkip === undefined) delete process.env.CLAUDE_CODE_SKIP_PROMPT_HISTORY;
+        else process.env.CLAUDE_CODE_SKIP_PROMPT_HISTORY = savedSkip;
+        if (savedConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+        else process.env.CLAUDE_CONFIG_DIR = savedConfigDir;
+    }
     const args = haikuArgs({ ...engine, backend: "haiku" });
     expect(args[args.indexOf("--tools") + 1]).toBe("");
     expect(args).toContain("--safe-mode"); expect(args).toContain("--strict-mcp-config");
+    expect(args).not.toContain("--no-session-persistence");
+    expect(haikuArgs({ ...engine, backend: "haiku" }, { persistence: false })).toContain("--no-session-persistence");
+    const root = temp(), { plan } = fixtureRelationPlan([engine]);
+    freezeRelations(root, plan, join(root, "freeze-policy"));
+    const stale = structuredClone(loadRelationArtifact(join(root, "freeze-policy")) as Record<string, unknown>);
+    (stale.toolPolicy as Record<string, unknown>).persistence = false;
+    expect(() => planFromArtifact(stale, false)).toThrow("closure mismatch");
     const envelope = { argv: args, cliIdentity: "fixture", events: [{ type: "system", subtype: "init", tools: [], mcp_servers: [], model: "fixture" }, { type: "result", result: "{}", is_error: false, total_cost_usd: .01 }], exitCode: 0, timedOut: false, truncated: false };
     expect(validateHaikuIsolation(envelope).model).toBe("fixture");
     expect(() => validateHaikuIsolation({ ...envelope, events: [{ ...envelope.events[0], tools: ["Read"] }, envelope.events[1]!] })).toThrow("tool inventory");

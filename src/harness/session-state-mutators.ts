@@ -23,6 +23,7 @@ import {
 	recordLiteralOccurrences,
 	recordRecentLineEdit,
 } from "./session-literals.js";
+import { recordToolTargetKind, type ToolTargetKind } from "./tool-sequence-provenance.js";
 import type { HarnessEvent, SessionTrajectory } from "./types.js";
 import {
 	classifyBrowserToolName,
@@ -188,12 +189,13 @@ export function trackToolCall(session: SessionTrajectory, event: HarnessEvent): 
 		session.local_tools_used++;
 	}
 
-	// Track tool sequence for pattern detection
-	const target = extractToolTarget(event);
+	// Track tool sequence for pattern detection + target provenance for classifier redaction
+	const { target, kind } = extractToolTargetWithKind(event);
 	session.tool_sequence.push(`${event.tool_name}:${target}`);
 	if (session.tool_sequence.length > 20) {
 		session.tool_sequence = session.tool_sequence.slice(-20);
 	}
+	recordToolTargetKind(session, kind);
 
 	// Verification-before-stop: record browser-MCP interactions as a UI
 	// verification signal. Bash-command verification signals are captured in
@@ -370,23 +372,23 @@ function trackTestCommand(session: SessionTrajectory, command: string): void {
 	}
 }
 
-/** Extract a short target identifier for tool sequence tracking (used in pattern detection) */
-function extractToolTarget(event: HarnessEvent): string {
+/** Extract a short target identifier and its source kind for tool sequence tracking */
+function extractToolTargetWithKind(event: HarnessEvent): { target: string; kind: ToolTargetKind } {
 	const input = event.tool_input || {};
-	if (input.file_path) return shortenPath(String(input.file_path));
-	if (input.path) return shortenPath(String(input.path));
+	if (input.file_path) return { target: shortenPath(String(input.file_path)), kind: "file" };
+	if (input.path) return { target: shortenPath(String(input.path)), kind: "file" };
 	if (input.command) {
 		const cmd = String(input.command);
 		// Extract the core command (first word + key args)
 		const parts = cmd.split(/\s+/);
 		const base = parts[0];
-		if (base === "npx" && parts[1]) return `${base} ${parts[1]}`;
-		if (base === "npm" && parts[1]) return `${base} ${parts[1]}`;
-		if (base === "git" && parts[1]) return `${base} ${parts[1]}`;
-		return nonNull(base).slice(0, 30);
+		if (base === "npx" && parts[1]) return { target: `${base} ${parts[1]}`, kind: "command" };
+		if (base === "npm" && parts[1]) return { target: `${base} ${parts[1]}`, kind: "command" };
+		if (base === "git" && parts[1]) return { target: `${base} ${parts[1]}`, kind: "command" };
+		return { target: nonNull(base).slice(0, 30), kind: "command" };
 	}
-	if (input.url) return String(input.url).slice(0, 40);
-	return "";
+	if (input.url) return { target: String(input.url).slice(0, 40), kind: "url" };
+	return { target: "", kind: "none" };
 }
 
 /** Shorten a file path to just filename or last 2 segments */
